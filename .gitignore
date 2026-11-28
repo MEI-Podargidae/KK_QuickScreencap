@@ -1,0 +1,25 @@
+# Local untracked machine paths & internal handoff notes
+.local_paths.json
+HANDOFF.md
+
+# Build artifacts & release zips (publish zips via GitHub Releases)
+发布/
+
+# Personal local installation & promotional asset scripts
+工具/安装到本体.py
+工具/生成一图流.py
+工具/生成封面图.py
+
+# Python / .NET / IDE / OS temporary files
+__pycache__/
+*.pyc
+*.pyo
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.bak*
+_tmp_*
+.DS_Store
+Thumbs.db
