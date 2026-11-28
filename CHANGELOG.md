@@ -15,6 +15,7 @@
      - 新增 `PostFxWorkspace` 工作区缓冲区复用池：预览图与后台录制线程全程复用既有缓冲区（**0 次逐帧 LOH 大数组分配**，避免长时间录屏堆内存碎片膨胀）。
      - 修复 `ApplyEyelidMask()` 在眼角与微眯低开合度下的分母截断问题（保留未截断 `colInner[x]`），消除过渡带边缘黑边硬接缝。
   4. **录屏后端并发与背压修复**：修复 `Fixed-FPS` 背压等待超时仍向满队列强塞帧的问题；为 `_recProcess` 补充 `_recProcessLock` 销毁互斥与 `CleanupRecorder()` 等待后台线程退出（防止提前关闭 `AutoResetEvent`）；后台线程文案改走纯数据 `TrByLang(_recActiveLang, ...)` 不再跨线程访问 `ConfigEntry`。
+  5. **可选捕获游戏内声音（`录声音`）**：在 MP4 / WebM 模式下新增默认关闭的 `录声音` 复选框（关闭 0 开销）；开启后自动采用「实时不减速」墙钟对齐模式挂载轻量 `QuickAudioCaptureTap`（基于 Unity `AudioListener.OnAudioFilterRead`，只录游戏内原声不录桌面杂音），并在成片末尾自动 `-c:v copy -c:a aac/libopus` 无损合流音画。
 
 ## v1.4.2 (2026-11-28)
 - **修复游戏本体 / 捏人界面（Maker）每帧卡成 PPT 问题 / Fix Severe Lag in Main Game & Character Maker**：

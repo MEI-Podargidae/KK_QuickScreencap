@@ -19,6 +19,143 @@ using UnityEngine;
 
 namespace MeiJiang.KKQuickScreencap
 {
+    internal sealed class QuickAudioCaptureTap : MonoBehaviour
+    {
+        private readonly object _lock = new object();
+        private volatile bool _recording;
+        private FileStream _fs;
+        private int _sampleRate = 48000;
+        private int _channels;
+        private long _dataBytes;
+        private byte[] _pcmBuf;
+
+        public void Begin(string wavPath, int sampleRate)
+        {
+            lock (_lock)
+            {
+                StopLocked();
+                _sampleRate = sampleRate > 8000 ? sampleRate : 48000;
+                _channels = 0;
+                _dataBytes = 0;
+                _fs = new FileStream(wavPath, FileMode.Create, FileAccess.Write, FileShare.Read, 65536);
+                byte[] placeholder = new byte[44];
+                _fs.Write(placeholder, 0, 44);
+                _recording = true;
+            }
+        }
+
+        private void OnAudioFilterRead(float[] data, int channels)
+        {
+            if (!_recording || data == null || data.Length == 0) return;
+
+            lock (_lock)
+            {
+                if (!_recording || _fs == null) return;
+                if (_channels <= 0)
+                    _channels = channels > 0 ? channels : 2;
+
+                int samples = data.Length;
+                int need = samples * 2;
+                if (_pcmBuf == null || _pcmBuf.Length < need)
+                    _pcmBuf = new byte[need];
+
+                int bi = 0;
+                for (int i = 0; i < samples; i++)
+                {
+                    float s = data[i];
+                    if (s > 1f) s = 1f;
+                    else if (s < -1f) s = -1f;
+                    int val = (int)(s >= 0f ? (s * 32767f + 0.5f) : (s * 32768f - 0.5f));
+                    if (val > 32767) val = 32767;
+                    else if (val < -32768) val = -32768;
+                    _pcmBuf[bi++] = (byte)(val & 0xFF);
+                    _pcmBuf[bi++] = (byte)((val >> 8) & 0xFF);
+                }
+
+                _fs.Write(_pcmBuf, 0, need);
+                _dataBytes += need;
+            }
+        }
+
+        public bool StopAndFinalize()
+        {
+            _recording = false;
+            lock (_lock)
+            {
+                return StopLocked();
+            }
+        }
+
+        private bool StopLocked()
+        {
+            _recording = false;
+            if (_fs == null) return false;
+
+            bool hasData = (_dataBytes > 0 && _channels > 0);
+            try
+            {
+                if (_dataBytes > 0x7FFFFFC0L)
+                    _dataBytes = 0x7FFFFFC0L;
+
+                int ch = _channels > 0 ? _channels : 2;
+                int sr = _sampleRate > 8000 ? _sampleRate : 48000;
+                uint dataLen = (uint)_dataBytes;
+                uint riffLen = 36u + dataLen;
+                uint byteRate = (uint)(sr * ch * 2);
+                ushort blockAlign = (ushort)(ch * 2);
+
+                byte[] hdr = new byte[44];
+                hdr[0] = (byte)'R'; hdr[1] = (byte)'I'; hdr[2] = (byte)'F'; hdr[3] = (byte)'F';
+                WriteLe32(hdr, 4, riffLen);
+                hdr[8] = (byte)'W'; hdr[9] = (byte)'A'; hdr[10] = (byte)'V'; hdr[11] = (byte)'E';
+                hdr[12] = (byte)'f'; hdr[13] = (byte)'m'; hdr[14] = (byte)'t'; hdr[15] = (byte)' ';
+                WriteLe32(hdr, 16, 16u);
+                WriteLe16(hdr, 20, 1);
+                WriteLe16(hdr, 22, (ushort)ch);
+                WriteLe32(hdr, 24, (uint)sr);
+                WriteLe32(hdr, 28, byteRate);
+                WriteLe16(hdr, 32, blockAlign);
+                WriteLe16(hdr, 34, 16);
+                hdr[36] = (byte)'d'; hdr[37] = (byte)'a'; hdr[38] = (byte)'t'; hdr[39] = (byte)'a';
+                WriteLe32(hdr, 40, dataLen);
+
+                _fs.Flush();
+                _fs.Seek(0, SeekOrigin.Begin);
+                _fs.Write(hdr, 0, 44);
+                _fs.Flush();
+            }
+            catch
+            {
+                hasData = false;
+            }
+            finally
+            {
+                try { _fs.Close(); } catch { }
+                _fs = null;
+            }
+            return hasData;
+        }
+
+        private static void WriteLe16(byte[] b, int offset, ushort v)
+        {
+            b[offset] = (byte)(v & 0xFF);
+            b[offset + 1] = (byte)((v >> 8) & 0xFF);
+        }
+
+        private static void WriteLe32(byte[] b, int offset, uint v)
+        {
+            b[offset] = (byte)(v & 0xFF);
+            b[offset + 1] = (byte)((v >> 8) & 0xFF);
+            b[offset + 2] = (byte)((v >> 16) & 0xFF);
+            b[offset + 3] = (byte)((v >> 24) & 0xFF);
+        }
+
+        private void OnDestroy()
+        {
+            StopAndFinalize();
+        }
+    }
+
     public partial class QuickScreencapPlugin
     {
         private const int RecIdle = 0;
@@ -38,6 +175,7 @@ namespace MeiJiang.KKQuickScreencap
         private ConfigEntry<int> _recMaxDurationSec; // 0=不限, 5, 10, 15, 30
         private ConfigEntry<bool> _recUseHardwareEnc;
         private ConfigEntry<bool> _recSyncTimeline;
+        private ConfigEntry<bool> _recRecordAudio;
         private ConfigEntry<string> _ffmpegCustomPath;
 
         // ── FFmpeg / NVENC / Timeline 探测状态 ──────────────────
@@ -86,10 +224,17 @@ namespace MeiJiang.KKQuickScreencap
         private bool _recActiveUseNvenc;
         private bool _recActiveUseFfmpeg;
         private bool _recActiveTimelineSync;
+        private bool _recActiveRecordAudio;
+        private volatile bool _recAudioCapturedOk;
+        private QuickAudioCaptureTap _recAudioTap;
+        private int _recAudioSampleRate = 48000;
+        private bool _recAudioStarted;
+        private float _recFirstFrameRealtime;
         private PostFxParams _recActivePostFx;
         private int _recMaxQueueFrames = 10;
         private string _recActiveOutPath = "";
         private string _recTempVideoPath = "";
+        private string _recTempAudioPath = "";
 
         private int _recPrevCaptureFramerate;
         private bool _recCaptureFramerateApplied;
@@ -177,6 +322,8 @@ namespace MeiJiang.KKQuickScreencap
                 "检测到可用 h264_nvenc 且 FFmpeg 支持时优先使用显卡硬件编码 MP4");
             _recSyncTimeline = Config.Bind<bool>("录制", "随Timeline起止", false,
                 "检测到 Timeline 插件时，开始录制自动从 0 秒播放并在播放完一轮后自动结束");
+            _recRecordAudio = Config.Bind<bool>("录制", "录制游戏声音", false,
+                "仅对 MP4 / WebM 生效；需配合实时不减速模式捕获游戏内声音（不录桌面其它程序声音）");
             _ffmpegCustomPath = Config.Bind<string>("录制", "自定义FFmpeg路径", "",
                 "留空则自动探测 VideoExport / 插件目录 / 系统 PATH 中的 ffmpeg");
         }
@@ -469,11 +616,12 @@ namespace MeiJiang.KKQuickScreencap
             GetRecordingDimensions(out recW, out recH);
             int fps = GetActiveRecordingFps();
             bool useHw = _recUseHardwareEnc != null && _recUseHardwareEnc.Value;
+            bool recAud = _recRecordAudio != null && _recRecordAudio.Value;
             bool fxOn = HasActivePostFx();
             string customDir = _customSaveDir != null ? (_customSaveDir.Value ?? "") : "";
             string key = string.Format(CultureInfo.InvariantCulture,
-                "{0}|{1}|{2}x{3}@{4}|{5}|{6}|{7}|{8}|{9}|{10}",
-                fmt, qual, recW, recH, fps, _ffmpegPath, _nvencSupported, useHw, fxOn, Lang, customDir);
+                "{0}|{1}|{2}x{3}@{4}|{5}|{6}|{7}|{8}|{9}|{10}|{11}",
+                fmt, qual, recW, recH, fps, _ffmpegPath, _nvencSupported, useHw, recAud, fxOn, Lang, customDir);
 
             float now = Time.realtimeSinceStartup;
             if (_hasCachedRecEst && key == _cachedRecEstKey && now < _cachedRecEstExpireRealtime)
@@ -563,7 +711,9 @@ namespace MeiJiang.KKQuickScreencap
                 est.BadgeText = est.HardBlocked ? Tr("已阻断", "Blocked", "制限中") : Tr("过载预警", "Overload", "過負荷");
 
             string vramTotalStr = string.Format(CultureInfo.InvariantCulture, "{0:F0}GB", est.VramMB / 1024f);
-            string fxSumTag = fxOn ? Tr(" ｜ +后期滤镜", " | +Post-FX", " | +簡易補正") : "";
+            bool audOn = (fmt != 1 && est.UsingFfmpeg && _recRecordAudio != null && _recRecordAudio.Value);
+            string audSumTag = audOn ? Tr(" ｜ +声音", " | +Audio", " | +音声") : "";
+            string fxSumTag = (fxOn ? Tr(" ｜ +后期滤镜", " | +Post-FX", " | +簡易補正") : "") + audSumTag;
             string diskStr = (est.FreeDiskGB >= 0f
                 ? string.Format(CultureInfo.InvariantCulture, " ｜ 盘余 {0:F1}GB", est.FreeDiskGB)
                 : "") + fxSumTag;
@@ -793,6 +943,41 @@ namespace MeiJiang.KKQuickScreencap
             return path;
         }
 
+        private AudioListener FindActiveAudioListener()
+        {
+            Camera cam = GetMainCameraCached();
+            if (cam != null)
+            {
+                AudioListener al = cam.GetComponent<AudioListener>();
+                if (al != null && al.enabled && al.gameObject.activeInHierarchy)
+                    return al;
+            }
+            UnityEngine.Object[] all = UnityEngine.Object.FindObjectsOfType(typeof(AudioListener));
+            if (all != null)
+            {
+                for (int i = 0; i < all.Length; i++)
+                {
+                    AudioListener al = all[i] as AudioListener;
+                    if (al != null && al.enabled && al.gameObject.activeInHierarchy)
+                        return al;
+                }
+            }
+            return null;
+        }
+
+        private void FinalizeAudioTapOnMainThread()
+        {
+            QuickAudioCaptureTap tap = _recAudioTap;
+            _recAudioTap = null;
+            if (tap != null)
+            {
+                bool ok = false;
+                try { ok = tap.StopAndFinalize(); } catch { ok = false; }
+                _recAudioCapturedOk = ok;
+                try { Destroy(tap); } catch { }
+            }
+        }
+
         private void StartRecording()
         {
             if (_recStateInt != RecIdle || _capturing) return;
@@ -816,17 +1001,35 @@ namespace MeiJiang.KKQuickScreencap
             int qual = Mathf.Clamp(_recQuality.Value, 0, 2);
             int syncMode = Mathf.Clamp(_recSyncMode.Value, 0, 1);
 
+            bool wantAudio = (fmt != 1 && est.UsingFfmpeg && _recRecordAudio != null && _recRecordAudio.Value);
+            if (wantAudio && syncMode == 0)
+                syncMode = 1; // 音画同步必须采用真实墙钟实时步进
+
+            AudioListener activeListener = wantAudio ? FindActiveAudioListener() : null;
+            if (wantAudio && activeListener == null)
+            {
+                wantAudio = false;
+                WriteDebugLog("REC", "AudioListener not found; falling back to silent video.");
+            }
+
             string outPath = BuildRecordOutputPath(est.RecW, est.RecH, est.Fps, fmt);
+            string dir = Path.GetDirectoryName(outPath);
+            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture);
             string tmpVid = "";
+            string tmpAud = "";
             if (fmt == 1 && est.UsingFfmpeg)
             {
-                string dir = Path.GetDirectoryName(outPath);
-                string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture);
                 tmpVid = Path.Combine(dir, "_tmp_qsc_" + stamp + ".mp4");
+            }
+            else if (wantAudio)
+            {
+                tmpVid = Path.Combine(dir, "_tmp_qsc_vid_" + stamp + (fmt == 2 ? ".webm" : ".mp4"));
+                tmpAud = Path.Combine(dir, "_tmp_qsc_aud_" + stamp + ".wav");
             }
 
             try
             {
+                FinalizeAudioTapOnMainThread();
                 ReleaseRecorderGpuResources();
 
                 _recRt = new RenderTexture(est.RecW, est.RecH, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default);
@@ -863,8 +1066,19 @@ namespace MeiJiang.KKQuickScreencap
                 _recMaxQueueFrames = est.MaxQueueFrames;
                 _recActiveOutPath = outPath;
                 _recTempVideoPath = tmpVid;
+                _recTempAudioPath = tmpAud;
+                _recActiveRecordAudio = wantAudio;
+                _recAudioCapturedOk = false;
+                _recAudioStarted = false;
+                _recAudioSampleRate = AudioSettings.outputSampleRate > 8000 ? AudioSettings.outputSampleRate : 48000;
                 _recActivePostFx = CapturePostFxParams();
                 _recActiveLang = Lang;
+
+                if (wantAudio)
+                {
+                    _recAudioTap = activeListener.gameObject.AddComponent<QuickAudioCaptureTap>();
+                    _recAudioTap.hideFlags = HideFlags.HideAndDontSave;
+                }
 
                 _recStopRequested = false;
                 _recWriterFailed = false;
@@ -879,11 +1093,12 @@ namespace MeiJiang.KKQuickScreencap
                 _recDroppedFrames = 0;
                 _recStartRealtime = Time.realtimeSinceStartup;
                 _recNextFrameRealtime = _recStartRealtime;
+                _recFirstFrameRealtime = _recStartRealtime;
                 _recLastTimelineTime = -1f;
 
                 if (est.UsingFfmpeg)
                 {
-                    string targetPipeFile = (fmt == 1) ? tmpVid : outPath;
+                    string targetPipeFile = !string.IsNullOrEmpty(tmpVid) ? tmpVid : outPath;
                     string args = BuildFfmpegPipeArgs(est.RecW, est.RecH, est.Fps, fmt, qual, est.UsingNvenc, targetPipeFile);
 
                     ProcessStartInfo psi = new ProcessStartInfo();
@@ -1042,6 +1257,7 @@ namespace MeiJiang.KKQuickScreencap
         private void StopRecording()
         {
             if (_recStateInt != RecRecording) return;
+            FinalizeAudioTapOnMainThread();
             _recStopRequested = true;
             if (_recQueueSignal != null) _recQueueSignal.Set();
             RestoreCaptureFramerateIfNeeded();
@@ -1059,6 +1275,7 @@ namespace MeiJiang.KKQuickScreencap
             int expectedBytes = _recActiveW * _recActiveH * 3;
             int maxSec = _recMaxDurationSec != null ? _recMaxDurationSec.Value : 0;
             int maxFrames = maxSec > 0 ? (_recActiveFps * maxSec) : int.MaxValue;
+            bool needPostFxCopy = _recActivePostFx.HasAnyEffect();
 
             try
             {
@@ -1069,9 +1286,21 @@ namespace MeiJiang.KKQuickScreencap
                     if (_recStateInt != RecRecording || _recStopRequested || _recWriterFailed)
                         break;
 
-                    if (_recActiveSyncMode == 1)
+                    float now = Time.realtimeSinceStartup;
+                    int targetFramesByClock = 0;
+
+                    if (_recActiveRecordAudio)
                     {
-                        float now = Time.realtimeSinceStartup;
+                        if (_recAudioStarted)
+                        {
+                            float elapsed = Math.Max(0f, now - _recFirstFrameRealtime);
+                            targetFramesByClock = 1 + (int)Math.Floor(elapsed * _recActiveFps);
+                            if (_recCapturedFrames >= targetFramesByClock)
+                                continue;
+                        }
+                    }
+                    else if (_recActiveSyncMode == 1)
+                    {
                         if (now < _recNextFrameRealtime)
                             continue;
                         float step = 1f / Mathf.Max(1, _recActiveFps);
@@ -1080,12 +1309,9 @@ namespace MeiJiang.KKQuickScreencap
                             _recNextFrameRealtime = now + step;
                     }
 
-                    Camera cam = Camera.main;
+                    Camera cam = GetMainCameraCached();
                     if (cam == null || _recRt == null || _recTex == null)
-                    {
-                        _recStopRequested = true;
                         break;
-                    }
 
                     // 有界队列背压控制
                     int curCount;
@@ -1136,10 +1362,8 @@ namespace MeiJiang.KKQuickScreencap
 
                     byte[] raw = _recTex.GetRawTextureData();
                     if (raw == null || raw.Length < expectedBytes)
-                    {
-                        _recStopRequested = true;
                         break;
-                    }
+
                     if (raw.Length != expectedBytes)
                     {
                         byte[] trimmed = new byte[expectedBytes];
@@ -1147,18 +1371,39 @@ namespace MeiJiang.KKQuickScreencap
                         raw = trimmed;
                     }
 
+                    if (_recActiveRecordAudio && !_recAudioStarted && _recAudioTap != null)
+                    {
+                        _recAudioTap.Begin(_recTempAudioPath, _recAudioSampleRate);
+                        _recFirstFrameRealtime = Time.realtimeSinceStartup;
+                        _recAudioStarted = true;
+                        targetFramesByClock = 1;
+                    }
+
+                    int enqTarget = _recActiveRecordAudio ? Math.Max(1, targetFramesByClock - _recCapturedFrames) : 1;
+                    if (enqTarget > 4) enqTarget = 4;
+
                     lock (_recQueueLock)
                     {
                         _recFrameQueue.Enqueue(raw);
+                        _recCapturedFrames++;
+
+                        // 实时音频模式下若偶发掉帧则少量补帧锁住音画总时长，开启后期时克隆缓冲避免同帧重复滤波
+                        for (int dup = 1; dup < enqTarget && _recFrameQueue.Count < _recMaxQueueFrames && _recCapturedFrames < maxFrames; dup++)
+                        {
+                            byte[] item = raw;
+                            if (needPostFxCopy)
+                            {
+                                item = new byte[expectedBytes];
+                                Buffer.BlockCopy(raw, 0, item, 0, expectedBytes);
+                            }
+                            _recFrameQueue.Enqueue(item);
+                            _recCapturedFrames++;
+                        }
                     }
                     if (_recQueueSignal != null) _recQueueSignal.Set();
-                    _recCapturedFrames++;
 
                     if (_recCapturedFrames >= maxFrames)
-                    {
-                        _recStopRequested = true;
                         break;
-                    }
 
                     if (_recActiveTimelineSync && _recCapturedFrames > 2)
                     {
@@ -1169,10 +1414,7 @@ namespace MeiJiang.KKQuickScreencap
                             bool looped = (_recLastTimelineTime > tlDur * 0.5f && tlTime < _recLastTimelineTime);
                             bool reachedEnd = (tlDur > 0.2f && tlTime >= tlDur - (0.5f / Mathf.Max(1, _recActiveFps)));
                             if (!tlPlay || looped || reachedEnd)
-                            {
-                                _recStopRequested = true;
                                 break;
-                            }
                             _recLastTimelineTime = tlTime;
                         }
                     }
@@ -1180,6 +1422,7 @@ namespace MeiJiang.KKQuickScreencap
             }
             finally
             {
+                FinalizeAudioTapOnMainThread();
                 RestoreCaptureFramerateIfNeeded();
                 if (_recActiveTimelineSync && _timelineAvailable && _tlMethodStop != null)
                 {
@@ -1282,6 +1525,19 @@ namespace MeiJiang.KKQuickScreencap
                     {
                         RunFfmpegGifPalettePass(_recTempVideoPath, _recActiveOutPath, _recActiveQuality);
                     }
+                    else if (_recActiveRecordAudio)
+                    {
+                        if (_recAudioCapturedOk && !string.IsNullOrEmpty(_recTempAudioPath) && File.Exists(_recTempAudioPath))
+                        {
+                            RunFfmpegAudioMuxPass(_recTempVideoPath, _recTempAudioPath, _recActiveOutPath, _recActiveFormat);
+                        }
+                        else if (!string.IsNullOrEmpty(_recTempVideoPath) && File.Exists(_recTempVideoPath))
+                        {
+                            if (File.Exists(_recActiveOutPath)) File.Delete(_recActiveOutPath);
+                            File.Move(_recTempVideoPath, _recActiveOutPath);
+                            _recTempVideoPath = "";
+                        }
+                    }
                 }
                 else
                 {
@@ -1323,6 +1579,11 @@ namespace MeiJiang.KKQuickScreencap
                     try { if (File.Exists(_recTempVideoPath)) File.Delete(_recTempVideoPath); } catch { }
                     _recTempVideoPath = "";
                 }
+                if (!string.IsNullOrEmpty(_recTempAudioPath))
+                {
+                    try { if (File.Exists(_recTempAudioPath)) File.Delete(_recTempAudioPath); } catch { }
+                    _recTempAudioPath = "";
+                }
                 lock (_recQueueLock)
                 {
                     _recFrameQueue.Clear();
@@ -1350,6 +1611,45 @@ namespace MeiJiang.KKQuickScreencap
             }
         }
 
+        private void RunFfmpegAuxCommand(string args, string stageLabel)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = _ffmpegPath;
+            psi.Arguments = args;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardError = true;
+            psi.RedirectStandardOutput = false;
+
+            lock (_recStderrLock) { _recStderrTail.Clear(); }
+            Process p = null;
+            try
+            {
+                p = Process.Start(psi);
+                if (p == null)
+                    throw new InvalidOperationException("Failed to start FFmpeg (" + stageLabel + ").");
+
+                Process cap = p;
+                Thread errThread = new Thread(delegate() { DrainStderrWorker(cap); });
+                errThread.IsBackground = true;
+                errThread.Start();
+
+                if (!p.WaitForExit(120000))
+                {
+                    try { p.Kill(); } catch { }
+                    throw new TimeoutException(stageLabel + " timed out (>120s).");
+                }
+                try { errThread.Join(1000); } catch { }
+
+                if (p.ExitCode != 0)
+                    throw new InvalidOperationException(stageLabel + " exit=" + p.ExitCode + " (" + GetStderrSummary() + ")");
+            }
+            finally
+            {
+                if (p != null) { try { p.Dispose(); } catch { } }
+            }
+        }
+
         private void RunFfmpegGifPalettePass(string tmpMp4, string outGif, int qual)
         {
             if (string.IsNullOrEmpty(tmpMp4) || !File.Exists(tmpMp4))
@@ -1363,42 +1663,27 @@ namespace MeiJiang.KKQuickScreencap
             else
                 vf = "split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle";
 
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = _ffmpegPath;
-            psi.Arguments = string.Format(CultureInfo.InvariantCulture,
+            string args = string.Format(CultureInfo.InvariantCulture,
                 "-y -hide_banner -loglevel warning -i \"{0}\" -vf \"{1}\" -loop 0 \"{2}\"",
                 tmpMp4, vf, outGif);
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.RedirectStandardError = true;
-            psi.RedirectStandardOutput = false;
+            RunFfmpegAuxCommand(args, "GIF palette pass");
+        }
 
-            lock (_recStderrLock) { _recStderrTail.Clear(); }
-            Process p = null;
-            try
-            {
-                p = Process.Start(psi);
-                if (p == null)
-                    throw new InvalidOperationException("Failed to start FFmpeg GIF palette pass.");
+        private void RunFfmpegAudioMuxPass(string tmpVid, string tmpAud, string outFile, int fmt)
+        {
+            if (string.IsNullOrEmpty(tmpVid) || !File.Exists(tmpVid))
+                throw new FileNotFoundException("Temporary video missing for audio mux pass.");
+            if (string.IsNullOrEmpty(tmpAud) || !File.Exists(tmpAud))
+                throw new FileNotFoundException("Temporary WAV audio missing for audio mux pass.");
 
-                Thread errThread = new Thread(delegate() { DrainStderrWorker(p); });
-                errThread.IsBackground = true;
-                errThread.Start();
-
-                if (!p.WaitForExit(120000))
-                {
-                    try { p.Kill(); } catch { }
-                    throw new TimeoutException("GIF palette encoding timed out (>120s).");
-                }
-                try { errThread.Join(1000); } catch { }
-
-                if (p.ExitCode != 0)
-                    throw new InvalidOperationException("GIF palette pass exit=" + p.ExitCode + " (" + GetStderrSummary() + ")");
-            }
-            finally
-            {
-                if (p != null) { try { p.Dispose(); } catch { } }
-            }
+            string args = (fmt == 2)
+                ? string.Format(CultureInfo.InvariantCulture,
+                    "-y -hide_banner -loglevel warning -i \"{0}\" -i \"{1}\" -map 0:v:0 -map 1:a:0 -c:v copy -c:a libopus -b:a 128k -ac 2 -shortest \"{2}\"",
+                    tmpVid, tmpAud, outFile)
+                : string.Format(CultureInfo.InvariantCulture,
+                    "-y -hide_banner -loglevel warning -i \"{0}\" -i \"{1}\" -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -ac 2 -shortest -movflags +faststart \"{2}\"",
+                    tmpVid, tmpAud, outFile);
+            RunFfmpegAuxCommand(args, "Audio mux pass");
         }
 
         private void ReleaseRecorderGpuResources()
@@ -1418,6 +1703,7 @@ namespace MeiJiang.KKQuickScreencap
 
         private void AbortRecorderImmediate()
         {
+            FinalizeAudioTapOnMainThread();
             RestoreCaptureFramerateIfNeeded();
             _recStopRequested = true;
             _recWriterFailed = true;
@@ -1438,6 +1724,11 @@ namespace MeiJiang.KKQuickScreencap
             {
                 try { if (File.Exists(_recTempVideoPath)) File.Delete(_recTempVideoPath); } catch { }
                 _recTempVideoPath = "";
+            }
+            if (!string.IsNullOrEmpty(_recTempAudioPath))
+            {
+                try { if (File.Exists(_recTempAudioPath)) File.Delete(_recTempAudioPath); } catch { }
+                _recTempAudioPath = "";
             }
             lock (_recQueueLock) { _recFrameQueue.Clear(); }
             ReleaseRecorderGpuResources();
@@ -1565,13 +1856,24 @@ namespace MeiJiang.KKQuickScreencap
             if (GUILayout.Button(fixedFps ? Tr("逐帧丝滑", "Fixed-FPS", "コマ落ち無") : Tr("实时不减速", "Live-FPS", "実時間"),
                 fixedFps ? _activeBtnStyle : _buttonStyle, GUILayout.Height(28f * s)))
             {
-                if (isIdle) _recSyncMode.Value = fixedFps ? 1 : 0;
+                if (isIdle)
+                {
+                    int nextSync = fixedFps ? 1 : 0;
+                    _recSyncMode.Value = nextSync;
+                    if (nextSync == 0 && _recRecordAudio != null && _recRecordAudio.Value)
+                    {
+                        _recRecordAudio.Value = false;
+                        _statusText = Tr("已切回「逐帧丝滑」，为防音画错位已自动关闭「录声音」。",
+                            "Switched to Fixed-FPS; Audio disabled to avoid A/V drift.",
+                            "コマ落ち無しへ切替：音ズレ防止のため音声録画を切にしました。");
+                    }
+                }
             }
             GUILayout.EndHorizontal();
 
             GUILayout.Space(4f * s);
 
-            // 4. 时长上限 + NVENC / Timeline 选项 + 编码器状态徽标
+            // 4. 时长上限 + 录声音 + NVENC / Timeline 选项 + 编码器状态徽标
             GUILayout.BeginHorizontal();
             GUILayout.Label(Tr("时长", "Limit", "上限"), _smallStyle, GUILayout.Width(44f * s), GUILayout.Height(26f * s));
             int[] durOpts = new int[] { 0, 5, 10, 15, 30 };
@@ -1585,7 +1887,24 @@ namespace MeiJiang.KKQuickScreencap
                 }
             }
 
-            GUILayout.Space(8f * s);
+            GUILayout.Space(6f * s);
+            if (fmt != 1 && est.UsingFfmpeg && _recRecordAudio != null)
+            {
+                bool newAud = GUILayout.Toggle(_recRecordAudio.Value,
+                    Tr("录声音", "Audio", "音声"), _toggleStyle, GUILayout.Height(26f * s));
+                if (isIdle && newAud != _recRecordAudio.Value)
+                {
+                    _recRecordAudio.Value = newAud;
+                    if (newAud && _recSyncMode.Value == 0)
+                    {
+                        _recSyncMode.Value = 1;
+                        _statusText = Tr("已开启「录声音」，自动切至「实时不减速」保证音画同步。",
+                            "Audio ON: switched to Live-FPS for A/V sync.",
+                            "音声有効：音ズレ防止のため実時間モードへ切替えました。");
+                    }
+                }
+            }
+
             if (_isNvidiaGpu && fmt == 0 && est.UsingFfmpeg)
             {
                 bool newNv = GUILayout.Toggle(_recUseHardwareEnc.Value,
