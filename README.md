@@ -1,8 +1,8 @@
 # KK_QuickScreencap（快捷比例截图器）
 
-> **v1.4.3** ｜ License: **[GNU GPL v3.0](./LICENSE)** ｜ Authors: **MEI-Podargidae (`槑雕`) & Gemini-4-Hydrogen (`氢基米`)**  
+> **v1.4.3** ｜ License: **[GNU GPL v3.0](./LICENSE)** ｜ Authors: **[MEI-Podargidae (`槑雕`)](https://www.pixiv.net/users/126202762) & Gemini-4-Hydrogen (`氢基米`)**  
 > Runtime Compatibility: **Koikatu (KK, Unity 5.6)** & **Koikatsu Sunshine (KKS, Unity 2019.4)** / **CharaStudio**  
-> Language: [简体中文](#简体中文) | [English](#english) | [日本語](#日本語) | [Changelog](./CHANGELOG.md)
+> Language: [简体中文](#简体中文) | [English](#english) | [日本語](#日本語) | [Changelog](./CHANGELOG.md) | [Pixiv 主页](https://www.pixiv.net/users/126202762)
 
 ---
 
@@ -96,6 +96,12 @@ This plugin builds upon or softly integrates at runtime via reflection / externa
 - **[IllusionMods / BepisPlugins (`Screencap`)](https://github.com/IllusionMods/BepisPlugins)** (GPL-3.0) — Inspiration and optional per-shot capture hook integration
 - **VideoExport / FFmpeg** — Inspiration and optional external CLI pipe support if installed by user
 - **Timeline** — Optional runtime playback sync in CharaStudio
+
+---
+
+## Author / 作者主页 / 作者プロフィール
+
+- **Pixiv**: https://www.pixiv.net/users/126202762 （槑雕 / MEI-Podargidae — 平时主要发些恋活工作室场景与摄影图，插件用着顺手的话欢迎来 Pixiv 逛逛～ / Feel free to drop by my Pixiv for Koikatu studio works & screenshots! / コイカツのスタジオ作品などを投稿しています。よければ Pixiv にも遊びに来てください！）
 
 ---
 
